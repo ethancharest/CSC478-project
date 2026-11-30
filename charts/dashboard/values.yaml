@@ -59,6 +59,24 @@ storage:
     - timeo=600
     - retrans=2
 
+# How long frontend and backend pods stay bound to a node that has stopped
+# responding before Kubernetes moves them elsewhere. Kubernetes' default is
+# 300 seconds; 30 makes failover quick. Lower values react faster but can move
+# pods during a short network blip. Set to null to use the Kubernetes default.
+failover:
+  tolerationSeconds: 30
+
+# When Kubernetes stops a frontend or backend pod (a rolling update, a scale-down,
+# a drain), it removes the pod from the load balancer at the same moment it tells
+# the pod to stop, and the routing takes a moment to catch up. Keeping the pod
+# serving for a few more seconds stops those late requests from failing.
+shutdownDelaySeconds: 5
+
+# Voluntary disruptions such as "kubectl drain" must leave at least this many
+# pods of each tier running.
+podDisruptionBudget:
+  minAvailable: 1
+
 ingress:
   enabled: true
   # RKE2 v1.36+ ships Traefik as its ingress controller.

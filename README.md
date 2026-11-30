@@ -6,7 +6,7 @@ This project takes the **Container Dashboard**, a three-tier web app I built in 
 
 In CSC 468 the whole app ran with Docker Compose on one CloudLab VM, so if that machine went down, the app went down. Here, every step is automated, from creating the virtual machines to running the app, and Kubernetes keeps the app running: it spreads copies across machines, replaces failed containers, and scales on demand.
 
-**Status (project midpoint):** the full pipeline works end to end. GitHub Actions builds the images, one notebook builds the cluster, and a second notebook deploys the app with Helm. Remaining work is listed at the bottom.
+**Status:** the full pipeline works end to end. GitHub Actions builds the images, `notebooks/deploy.ipynb` builds the cluster and deploys the app with Helm, and `notebooks/project_tests.ipynb` checks scaling, self-healing, persistence, upgrades and rollbacks, and recovery from node maintenance and node failure.
 
 ## Architecture
 
@@ -17,8 +17,9 @@ The system has three stages, each owned by a different tool:
 | Stage | Tool | Result |
 |---|---|---|
 | **Build** | GitHub Actions | Frontend and backend images on GitHub Container Registry (GHCR) |
-| **Infrastructure** | FABlib + Ansible (`notebooks/provision-cluster.ipynb`) | 3 Ubuntu VMs on a private network, running RKE2 Kubernetes, with an NFS share and Helm |
-| **Application** | Helm (`notebooks/deploy-app.ipynb`) | The Container Dashboard running in namespace `csc478` |
+| **Infrastructure** | FABlib + Ansible (`notebooks/deploy.ipynb`) | 3 Ubuntu VMs on a private network, running RKE2 Kubernetes, with an NFS share and Helm |
+| **Application** | Helm (`notebooks/deploy.ipynb`) | The Container Dashboard running in namespace `csc478` |
+| **Verification** | `notebooks/project_tests.ipynb` | Nine PASS/FAIL tests of the running system |
 
 **Request path:** browser → SSH tunnel through the FABRIC bastion → Traefik ingress (port 80) → `frontend` Service → Nginx pods → `/api/` → `backend` Service → Flask pods → `db` Service → PostgreSQL → files on the NFS share on node1.
 
@@ -35,12 +36,12 @@ The architecture planned in Deliverable 1 is in [`docs/architecture-deliverable1
 │   ├── db/init.sql                      schema for local runs
 │   └── docker-compose.yml               run the app locally without a cluster
 ├── charts/dashboard/                    Helm chart for the app on Kubernetes
-│   ├── values.yaml                      every setting: replicas, image tag, storage, ingress
+│   ├── values.yaml                      every setting: replicas, image tag, storage, failover, ingress
 │   ├── files/init.sql                   schema (Helm can only read files inside the chart)
-│   └── templates/                       Deployments, StatefulSet, Services, PV/PVC, Secret, ConfigMaps, Ingress
+│   └── templates/                       Deployments, StatefulSet, Services, PV/PVC, Secret, ConfigMaps, Ingress, PodDisruptionBudgets
 ├── notebooks/
-│   ├── provision-cluster.ipynb          builds the FABRIC slice and the RKE2 cluster
-│   └── deploy-app.ipynb                 installs the chart, verifies it, runs the experiments
+│   ├── deploy.ipynb                     builds the cluster, deploys the app, opens the tunnel
+│   └── project_tests.ipynb              tests the running system, PASS/FAIL
 ├── playbook/                            Ansible
 │   ├── playbook-nfs.yml                 NFS server on node1, clients on node2/node3
 │   ├── playbook-helm.yml                installs Helm on node1
@@ -53,11 +54,11 @@ The architecture planned in Deliverable 1 is in [`docs/architecture-deliverable1
 
 ### Prerequisites
 
-- The course's `fabric` environment running in Docker, with a valid FABRIC configuration (bastion key, slice key, project ID).
-- This repository cloned into a git-ignored folder inside `fabric`:
+- The course's `fabric-examples` environment running in Docker, with a valid FABRIC configuration (bastion key, slice key, project ID).
+- This repository cloned into a git-ignored folder inside `fabric-examples`:
 
   ```bash
-  cd fabric
+  cd fabric-examples
   mkdir projects && echo '*' > projects/.gitignore
   git clone https://github.com/ethancharest/CSC478-project.git projects/csc478-project
   ```
@@ -71,47 +72,45 @@ The architecture planned in Deliverable 1 is in [`docs/architecture-deliverable1
         - ./projects:/home/fabric/projects
   ```
 
-### 1. Build the cluster: `notebooks/provision-cluster.ipynb`
+### 1. Deploy everything: `notebooks/deploy.ipynb`
 
-Run all cells. The notebook:
+Open it and **Run All**. It takes about 15–30 minutes and needs no other steps:
 
-1. Finds a FABRIC site with enough free cores and RAM. If anything fails at a site, it deletes that slice and tries the next one.
-2. Creates 3 VMs (8 cores, 10 GB RAM, 50 GB disk each) on a private L2 network, `192.168.1.0/24`.
-3. Generates the Ansible inventory and the prerequisite and RKE2 playbooks from the course templates.
-4. Runs four playbooks in order: **prereqs → NFS → RKE2 → Helm**. node1 becomes the RKE2 server and NFS server; node2 and node3 join as agents.
-5. Checks that all 3 nodes are `Ready` and that a test nginx app answers on port 30080, then removes the test app.
+1. **Build the cluster.** Deletes any slice left from an earlier run, then finds a FABRIC site with enough free cores and RAM. If anything fails at a site, it deletes that slice and tries the next one. It creates 3 VMs (8 cores, 10 GB RAM, 50 GB disk each) on a private L2 network, `192.168.1.0/24`, generates the Ansible inventory and playbooks from the course templates, pins the RKE2 release, and runs four playbooks in order: **prereqs → NFS → RKE2 → Helm**. node1 becomes the RKE2 server and NFS server; node2 and node3 join as agents.
+2. **Check the cluster.** All 3 nodes must be `Ready` on the pinned RKE2 version, and a test nginx app must answer on port 30080. The test app is then removed.
+3. **Deploy the app.** Uploads `charts/dashboard` to node1, runs `helm lint`, then:
 
-This takes about 15–30 minutes. Ansible output for each site goes to `notebooks/logs/<site>-ansible.log`.
+   ```bash
+   helm upgrade --install dashboard <chart> --namespace csc478 --create-namespace \
+     --set image.tag=sha-<commit> --wait --timeout 10m
+   ```
 
-### 2. Deploy the app: `notebooks/deploy-app.ipynb`
+4. **Verify it.** Lists the pods, Services, Ingress and PVC, and calls `/api/data` through the ingress several times. Different pod names come back, which shows the load balancing.
+5. **Open it.** Starts an SSH tunnel through the FABRIC bastion in the background and checks that the app answers through it. Then open **http://localhost:3000** on your computer. Port 3000 is one of the ports the course container publishes.
 
-Run sections 1–4. The notebook finds the running slice, uploads `charts/dashboard` to node1, and runs:
+Ansible output for each site goes to `notebooks/logs/<site>-ansible.log`, and the tunnel's output to `notebooks/logs/tunnel.log`. If the kernel restarts, set `RECONNECT = True` in section 9 to find the running slice and restart the tunnel without rebuilding.
 
-```bash
-helm upgrade --install dashboard <chart> --namespace csc478 --create-namespace --wait --timeout 10m
-```
+### 2. Test it: `notebooks/project_tests.ipynb`
 
-Then it lists the pods, Services, Ingress and PVC, and calls `/api/data` several times through the ingress. Different pod names come back, which shows the load balancing.
+With the app deployed, open it and **Run All**. It takes about 10–15 minutes. Each test reports **PASS** or **FAIL** with its evidence and undoes its own changes, and a summary table is printed at the end.
 
-### 3. Open the dashboard
-
-The cluster is only reachable through the FABRIC bastion. Section 5 of `deploy-app.ipynb` prints an SSH tunnel command. Paste it into a Jupyter terminal, leave it running, and open **http://localhost:3000** on your computer. Port 3000 is one of the ports the course container publishes.
-
-### 4. Experiments
-
-Section 6 of `deploy-app.ipynb` demonstrates each goal from the Deliverable 1 report:
-
-| Goal | Command | What you see |
+| # | Test | Passes when |
 |---|---|---|
-| Scaling | `helm upgrade ... --reuse-values --set backend.replicas=5` | Two more backend pods; new pod names on the dashboard |
-| Rollback | `helm rollback dashboard` | Release history shows numbered revisions; back to 3 replicas |
-| Self-healing | `kubectl delete pod <backend pod>` | Kubernetes immediately starts a replacement |
-| Persistence | `kubectl delete pod dashboard-postgres-0` | Log entries are still there after the pod comes back |
+| 1 | Cluster health | 3 nodes Ready on one RKE2 version, NFS export visible, Helm installed |
+| 2 | App reachable | `/api/health` answers through the ingress with the database connected |
+| 3 | Load balancing | 20 requests are answered by at least 2 different backend pods |
+| 4 | Scaling | `helm upgrade --set backend.replicas=5` gives 5 serving pods on more than one node, then rolls back |
+| 5 | Self-healing | A deleted backend pod is replaced automatically |
+| 6 | Persistence | A log entry survives the database pod being deleted and recreated |
+| 7 | Helm upgrade and rollback | An upgrade rolls out a new `environment` setting; `helm rollback` restores the old one |
+| 8 | Node drain | A worker is drained for maintenance; its pods move and at least 95% of health checks succeed |
+| 9 | Node failure | A worker's private network interface is taken down; it goes NotReady, its pods are replaced on the other nodes, the app is degraded for at most 120 s, and the node rejoins afterwards |
 
-### 5. Clean up
+Tests 8 and 9 use a worker that is not running the database pod. A background probe on node1 calls `/api/health` once per second during the upgrade and node tests. For a planned drain the bar is zero downtime in practice (95% of checks). For an unplanned failure some requests are bound to time out until Kubernetes declares the node dead (about 50 s), so that test measures how long the app was degraded instead. Individual tests can be turned off in the notebook's Setup cell.
 
-- `deploy-app.ipynb`, section 7: `helm uninstall` removes the app. The database Secret and the data on NFS are kept on purpose.
-- `provision-cluster.ipynb`, section 8: deletes the slice.
+### 3. Clean up
+
+The last section of `deploy.ipynb` has three flags, all off by default: `STOP_TUNNEL`, `UNINSTALL_APP` (runs `helm uninstall`; the database Secret and the data on NFS are kept on purpose) and `DELETE_SLICE`.
 
 ## How it works
 
@@ -121,7 +120,8 @@ Section 6 of `deploy-app.ipynb` demonstrates each goal from the Deliverable 1 re
 
 - A matrix builds `frontend` and `backend` in parallel for `linux/amd64`.
 - It logs in to GHCR with the workflow's temporary `GITHUB_TOKEN`, so no secrets are stored, and the workflow only gets `contents: read` and `packages: write`.
-- Each image is tagged `latest` and `sha-<commit>`, plus `<version>` on release tags. Pinning `image.tag` to a `sha-` tag in the chart gives a fully reproducible deployment.
+- Each image is tagged `latest` and `sha-<commit>`, plus `<version>` on release tags.
+- `deploy.ipynb` deploys the `sha-` tag of the newest commit that changed `app/`, so the cluster runs exactly the code in the repo. It checks that the tag exists on GHCR first, and falls back to `latest` with a message if it doesn't. `IMAGE_TAG` in its Configuration cell overrides this.
 - Layer caching keeps rebuilds fast.
 
 The images are public: `ghcr.io/ethancharest/csc478-frontend` and `ghcr.io/ethancharest/csc478-backend`. The cluster never builds anything; containerd on each node pulls these images.
@@ -132,7 +132,7 @@ The images are public: `ghcr.io/ethancharest/csc478-frontend` and `ghcr.io/ethan
 - **Ansible** configures the VMs over SSH through the FABRIC bastion:
   - `playbook-prereqs.yml`: packages, swap off, kernel modules, sysctl, hostnames, `/etc/hosts`.
   - `playbook-nfs.yml`: node1 exports `/opt/data` to `192.168.1.0/24`; node2 and node3 mount it.
-  - `playbook-rke2.yml`: installs RKE2 with `node-ip` set to the private address. It configures Canal (Flannel/Calico) to pick the private NIC, because FABRIC management interfaces are often IPv6-only and own the default route.
+  - `playbook-rke2.yml`: installs RKE2 with `node-ip` set to the private address. It configures Canal (Flannel/Calico) to pick the private NIC, because FABRIC management interfaces are often IPv6-only and own the default route. This playbook is generated from the course template on every run, so `deploy.ipynb` pins the release afterwards by adding `INSTALL_RKE2_VERSION` (`RKE2_VERSION` in its Configuration cell, currently `v1.36.5+rke2r1`) to both install commands. If the template ever changes so that this no longer matches, the notebook stops rather than installing an unpinned version.
   - `playbook-helm.yml`: installs Helm on node1.
 
 ### Application: the Helm chart
@@ -148,6 +148,7 @@ The images are public: `ghcr.io/ethancharest/csc478-frontend` and `ghcr.io/ethan
 | Secret | Random database password, generated on the first install |
 | ConfigMaps | `ENV`, `DB_HOST`, `DB_NAME`, and `init.sql` |
 | Ingress | Traefik routes port 80 to the frontend; the only way into the cluster |
+| PodDisruptionBudgets | A drain must leave at least one frontend and one backend pod running |
 
 Design decisions:
 
@@ -157,6 +158,9 @@ Design decisions:
 - **The password is never in Git.** Helm generates it on the first install, and the Secret is kept on `helm uninstall`, so a reinstall still matches the existing database files.
 - **The database has a startup probe.** It allows up to 5 minutes for the first initialization over NFS before liveness checks begin.
 - **Topology spread constraints** put frontend and backend replicas on different nodes.
+- **Fast failover.** When a node stops responding, Kubernetes normally waits 300 seconds before moving its pods. The chart's `failover.tolerationSeconds: 30` lowers that for the frontend and backend. The trade-off is that a short network blip can also move pods.
+- **Pods finish serving before they stop.** Kubernetes removes a stopping pod from the load balancer at the same moment it tells the pod to stop, and the routing takes a moment to catch up. A 5-second `preStop` delay (`shutdownDelaySeconds`) keeps frontend and backend pods answering during that gap. The node drain test found this: without it, about 1 request in 20 failed during a drain.
+- **Config changes roll the backend.** The backend reads its settings from the ConfigMap only at startup, so its pod template carries a checksum of the ConfigMap. Changing a setting with `helm upgrade` changes the checksum, which triggers a rolling update.
 - **The Downward API** passes each backend pod its own pod, node and namespace name, which the dashboard displays. Refreshing the page shows requests being balanced across pods and nodes.
 
 ### Application changes from CSC 468
@@ -182,21 +186,21 @@ Then open http://localhost. This uses the same Dockerfiles that GitHub Actions b
 
 | Deliverable 1 plan | What was built | Why |
 |---|---|---|
-| A FABlib notebook for the VMs, then an Ansible notebook that installs RKE2 **and** deploys the app | One notebook builds the whole cluster (FABlib + Ansible); a second deploys the app | Separates infrastructure from application, so the app can be redeployed without rebuilding the cluster |
+| A FABlib notebook for the VMs, then an Ansible notebook that installs RKE2 **and** deploys the app | One notebook, `deploy.ipynb`, builds the cluster and deploys the app; a second, `project_tests.ipynb`, tests it | One Run All rebuilds the whole system; the tests are separate so anyone can check the system without reading the deployment code |
 | Plain Kubernetes files applied with `kubectl` | A **Helm chart** | One versioned release: install, upgrade, roll back and uninstall with one command, with settings in one `values.yaml` |
 | Simple local storage that ties the database to one node | **NFS** share from node1 | The database pod can move between nodes and keep its data |
 | Push images to GHCR | Automated with **GitHub Actions** | Every change to `app/` produces versioned images without manual steps |
 | Expected to configure NAT64 for IPv6-only sites | Not needed so far | The nodes reached GitHub and GHCR at the sites used |
-| Pin the RKE2 version | Not done yet | The course playbook installs the current stable release; see remaining work |
-| Users reach the app through the ingress | Ingress plus an **SSH tunnel** through the FABRIC bastion | The VMs have no public addresses, so the bastion is the only way in |
+| Pin the RKE2 version | Pinned by `deploy.ipynb` after the playbook is generated | The course template installs whatever release is current, which would make rebuilds differ |
+| Users reach the app through the ingress | Ingress plus an **SSH tunnel** through the FABRIC bastion, started by `deploy.ipynb` | The VMs have no public addresses, so the bastion is the only way in |
+| Test that the app recovers when a container or node fails | `project_tests.ipynb`: self-healing, node drain, and a real node failure | Each goal from the report has a test that passes or fails on evidence |
 
-## Known limitations and remaining work
+## Known limitations
 
-- **node1 is a single point of failure.** It is both the Kubernetes control plane and the NFS server.
-- **One database replica.** Two Postgres processes can't share a data directory; real replication would need a Postgres operator.
-- **Combine the two notebooks** into one `notebooks/deploy.ipynb` that always rebuilds the cluster, deploys the app, and starts the tunnel automatically.
-- **Pin the RKE2 version** and pin `image.tag` to a `sha-` tag so every rebuild is identical.
-- **Show node failure:** drain a node and verify that the app keeps serving.
+- **node1 is a single point of failure.** It is the Kubernetes control plane, the NFS server and the entry point for the tunnel, so the node tests only fail node2 or node3.
+- **One database replica.** Two Postgres processes can't share a data directory; real replication would need a Postgres operator. If the database's node fails, Kubernetes deliberately does not start a second copy elsewhere until that node is confirmed gone, so the database stays down until the node returns.
+- **Pods don't move back on their own.** After a drain or failure, the returning node stays empty until pods are rescheduled. The tests restore the balance with a rolling restart.
+- **Reaching the app needs the tunnel.** The FABRIC VMs have no public IPv4 addresses.
 
 ## Documents
 

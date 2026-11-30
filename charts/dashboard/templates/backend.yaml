@@ -33,7 +33,12 @@ spec:
       labels:
         {{- include "dashboard.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: backend
+      annotations:
+        # Settings are read from the ConfigMap only when a pod starts, so a
+        # changed ConfigMap must roll the pods. The checksum changes with it.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      {{- include "dashboard.failoverTolerations" . | nindent 6 }}
       # Spread replicas across nodes so losing one node never takes out the tier.
       topologySpreadConstraints:
         - maxSkew: 1
@@ -47,6 +52,12 @@ spec:
         - name: backend
           image: {{ include "dashboard.image" (dict "root" . "component" "backend") }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.shutdownDelaySeconds }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ . }}"]
+          {{- end }}
           ports:
             - name: http
               containerPort: 5000

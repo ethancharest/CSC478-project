@@ -38,3 +38,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "dashboard.image" -}}
 {{- printf "%s/csc478-%s:%s" .root.Values.image.registry .component .root.Values.image.tag -}}
 {{- end -}}
+
+{{/*
+Tolerations that control how fast pods leave a failed node.
+Kubernetes adds these two taints to a node that is NotReady or unreachable.
+*/}}
+{{- define "dashboard.failoverTolerations" -}}
+{{- with .Values.failover.tolerationSeconds }}
+tolerations:
+  - key: node.kubernetes.io/not-ready
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: {{ . }}
+  - key: node.kubernetes.io/unreachable
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: {{ . }}
+{{- end }}
+{{- end -}}

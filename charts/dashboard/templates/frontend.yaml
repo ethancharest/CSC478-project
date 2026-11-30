@@ -33,6 +33,7 @@ spec:
         {{- include "dashboard.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: frontend
     spec:
+      {{- include "dashboard.failoverTolerations" . | nindent 6 }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -45,6 +46,12 @@ spec:
         - name: frontend
           image: {{ include "dashboard.image" (dict "root" . "component" "frontend") }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.shutdownDelaySeconds }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ . }}"]
+          {{- end }}
           ports:
             - name: http
               containerPort: 80
